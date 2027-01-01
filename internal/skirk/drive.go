@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,6 +29,9 @@ type DriveStore struct {
 	http                   *GoogleHTTPClient
 	normalUploadHTTP       *GoogleHTTPClient
 	normalDownloadHTTP     *GoogleHTTPClient
+	bulkMediaPool          []*GoogleHTTPClient
+	bulkUploadRR           atomic.Uint32
+	bulkDownloadRR         atomic.Uint32
 	slotReadHTTP           *GoogleHTTPClient
 	slotWriteHTTP          *GoogleHTTPClient
 	tokenSource            *AccessTokenSource
@@ -131,7 +135,22 @@ func NewDriveStoreWithTokenSource(httpClient *GoogleHTTPClient, tokenSource *Acc
 		folderID = ""
 	}
 	var normalUploadHTTP, normalDownloadHTTP *GoogleHTTPClient
-	if httpClient != nil && (cfg.SeparateUploadPool || cfg.SeparateBulkMediaPool) {
+	var bulkMediaPool []*GoogleHTTPClient
+	poolSize := cfg.BulkMediaPoolSize
+	if poolSize > 8 {
+		poolSize = 8
+	}
+	if httpClient != nil && poolSize >= 1 {
+		// Spread bulk media transfers across independent same-route HTTP
+		// clients while control, metadata, list, priority, and cleanup
+		// traffic stay isolated on httpClient.
+		bulkMediaPool = make([]*GoogleHTTPClient, poolSize)
+		for i := range bulkMediaPool {
+			bulkMediaPool[i] = NewGoogleHTTPClient(httpClient.route)
+		}
+		normalUploadHTTP = bulkMediaPool[0]
+		normalDownloadHTTP = bulkMediaPool[0]
+	} else if httpClient != nil && (cfg.SeparateUploadPool || cfg.SeparateBulkMediaPool) {
 		// Keep bulk media on one independent same-route pool. Metadata, list,
 		// priority traffic and cleanup retain the original connection pool.
 		normalUploadHTTP = NewGoogleHTTPClient(httpClient.route)
@@ -153,7 +172,23 @@ func NewDriveStoreWithTokenSource(httpClient *GoogleHTTPClient, tokenSource *Acc
 	if normalListPageSize != 100 && normalListPageSize != 500 && normalListPageSize != 1000 {
 		normalListPageSize = 100 // Direct constructor calls still fail safe without Config.Validate.
 	}
-	return &DriveStore{http: httpClient, normalUploadHTTP: normalUploadHTTP, normalDownloadHTTP: normalDownloadHTTP, slotReadHTTP: slotReadHTTP, slotWriteHTTP: slotWriteHTTP, tokenSource: tokenSource, folderID: folderID, space: space, quotaProject: cfg.QuotaProject, inlineSmallObjects: cfg.InlineSmallObjects, metadataOnlyPriority: cfg.MetadataOnlyPriority, metadataOnlyMaxBytes: metadataOnlyByteLimit(cfg.MetadataOnlyMaxBytes), metadataSlotV1: cfg.MetadataSlotV1, indexedClassProperties: cfg.IndexedClassProperties, normalListPageSize: normalListPageSize, uploadHedgeDelay: time.Duration(cfg.UploadHedgeDelayMS) * time.Millisecond, uploadHedgeSlots: make(chan struct{}, driveUploadHedgeMaxConcurrent), uploadStallHedgeDelay: time.Duration(cfg.UploadStallHedgeDelayMS) * time.Millisecond, uploadStallHedgeBudget: cfg.UploadStallHedgeBudgetBytes, uploadStallHedgeSlots: make(chan struct{}, 1), quota: newDriveQuotaStats(driveQuotaLogInterval()), backoff: newDriveQuotaBackoff()}
+	return &DriveStore{http: httpClient, normalUploadHTTP: normalUploadHTTP, normalDownloadHTTP: normalDownloadHTTP, bulkMediaPool: bulkMediaPool, slotReadHTTP: slotReadHTTP, slotWriteHTTP: slotWriteHTTP, tokenSource: tokenSource, folderID: folderID, space: space, quotaProject: cfg.QuotaProject, inlineSmallObjects: cfg.InlineSmallObjects, metadataOnlyPriority: cfg.MetadataOnlyPriority, metadataOnlyMaxBytes: metadataOnlyByteLimit(cfg.MetadataOnlyMaxBytes), metadataSlotV1: cfg.MetadataSlotV1, indexedClassProperties: cfg.IndexedClassProperties, normalListPageSize: normalListPageSize, uploadHedgeDelay: time.Duration(cfg.UploadHedgeDelayMS) * time.Millisecond, uploadHedgeSlots: make(chan struct{}, driveUploadHedgeMaxConcurrent), uploadStallHedgeDelay: time.Duration(cfg.UploadStallHedgeDelayMS) * time.Millisecond, uploadStallHedgeBudget: cfg.UploadStallHedgeBudgetBytes, uploadStallHedgeSlots: make(chan struct{}, 1), quota: newDriveQuotaStats(driveQuotaLogInterval()), backoff: newDriveQuotaBackoff()}
+}
+
+func (d *DriveStore) pickNormalUploadHTTP() *GoogleHTTPClient {
+	if len(d.bulkMediaPool) > 0 {
+		idx := (d.bulkUploadRR.Add(1) - 1) % uint32(len(d.bulkMediaPool))
+		return d.bulkMediaPool[idx]
+	}
+	return d.normalUploadHTTP
+}
+
+func (d *DriveStore) pickNormalDownloadHTTP() *GoogleHTTPClient {
+	if len(d.bulkMediaPool) > 0 {
+		idx := (d.bulkDownloadRR.Add(1) - 1) % uint32(len(d.bulkMediaPool))
+		return d.bulkMediaPool[idx]
+	}
+	return d.normalDownloadHTTP
 }
 
 func (d *DriveStore) MetadataOnlyPriorityEnabled() bool {
@@ -351,8 +386,10 @@ func (d *DriveStore) putObject(ctx context.Context, fileID, name string, data []
 		"Content-Type": "multipart/related; boundary=" + boundary,
 	}
 	primaryHTTP := d.http
-	if d.normalUploadHTTP != nil && isNormalGeneratedMuxUpload(fileID, name, len(data)) {
-		primaryHTTP = d.normalUploadHTTP
+	if isNormalGeneratedMuxUpload(fileID, name, len(data)) {
+		if picked := d.pickNormalUploadHTTP(); picked != nil {
+			primaryHTTP = picked
+		}
 	}
 	var proofDigest func() string
 	if fileID != "" {
@@ -717,7 +754,7 @@ func (d *DriveStore) GetByID(ctx context.Context, fileID string) ([]byte, error)
 // GetNormalByID uses the optional bulk pool. The mux calls this only for
 // normal data objects; priority reads and control calls stay on d.http.
 func (d *DriveStore) GetNormalByID(ctx context.Context, fileID string) ([]byte, error) {
-	client := d.normalDownloadHTTP
+	client := d.pickNormalDownloadHTTP()
 	if client == nil {
 		client = d.http
 	}
