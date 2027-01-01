@@ -447,6 +447,7 @@ type muxLane struct {
 	upload              chan []muxFrame
 	normalWake          chan struct{}
 	normalMu            sync.Mutex
+	normalSpace         chan struct{}
 	normalQueues        map[muxStreamKey][]muxFrame
 	normalQueueBytes    map[muxStreamKey]int
 	normalQueueFirstAt  map[muxStreamKey]time.Time
@@ -2011,8 +2012,6 @@ func (l *muxLane) enqueueNormalFrame(ctx context.Context, frame muxFrame) error 
 	started := time.Now()
 	loggedWait := false
 	key := frame.key()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
 	for {
 		l.normalMu.Lock()
 		if frame.sendContext != nil && frame.sendContext.Err() != nil {
@@ -2051,18 +2050,49 @@ func (l *muxLane) enqueueNormalFrame(ctx context.Context, frame muxFrame) error 
 		}
 		totalQueued := l.normalQueuedFrames
 		totalQueuedBytes := l.normalQueuedBytes
+		if l.normalSpace == nil {
+			l.normalSpace = make(chan struct{})
+		}
+		waitCh := l.normalSpace
 		l.normalMu.Unlock()
 		if !loggedWait && time.Since(started) >= 250*time.Millisecond && l.mux.t.Logger != nil {
 			loggedWait = true
 			l.mux.t.Logger.Printf("mux enqueue waiting role=%s stream=%016x kind=%d frame_seq=%d priority=false lane=%d normal_q=%d normal_q_bytes=%d stream_q=%d stream_q_bytes=%d", l.mux.role, frame.StreamID, frame.Kind, frame.Seq, l.idx, totalQueued, totalQueuedBytes, streamLen, streamBytes)
 		}
+		var logTimer *time.Timer
+		var logCh <-chan time.Time
+		if !loggedWait && l.mux.t.Logger != nil {
+			remaining := 250*time.Millisecond - time.Since(started)
+			if remaining < 0 {
+				remaining = 0
+			}
+			logTimer = time.NewTimer(remaining)
+			logCh = logTimer.C
+		}
 		select {
 		case <-ctx.Done():
+			if logTimer != nil {
+				logTimer.Stop()
+			}
 			return ctx.Err()
 		case <-muxFrameSendDone(frame):
+			if logTimer != nil {
+				logTimer.Stop()
+			}
 			return context.Canceled
-		case <-ticker.C:
+		case <-waitCh:
+			if logTimer != nil {
+				logTimer.Stop()
+			}
+		case <-logCh:
 		}
+	}
+}
+
+func (l *muxLane) signalNormalSpaceLocked() {
+	if l.normalSpace != nil {
+		close(l.normalSpace)
+		l.normalSpace = nil
 	}
 }
 
@@ -2122,6 +2152,7 @@ func (m *driveMux) dropOutboundNormalFrames(key muxStreamKey) {
 			break
 		}
 	}
+	l.signalNormalSpaceLocked()
 	l.normalMu.Unlock()
 	completeMuxFrameAcks(frames, context.Canceled)
 	l.signalNormalFrames()
@@ -2283,6 +2314,7 @@ func (l *muxLane) takeNormalBatch(ctx context.Context) ([]muxFrame, bool) {
 				delete(l.normalQueueBytes, key)
 				delete(l.normalQueueFirstAt, key)
 				delete(l.normalQueuedStreams, key)
+				l.signalNormalSpaceLocked()
 				l.normalMu.Unlock()
 				continue
 			}
@@ -2341,6 +2373,7 @@ func (l *muxLane) takeNormalBatch(ctx context.Context) ([]muxFrame, bool) {
 			}
 			remainingFrames := l.normalQueuedFrames
 			remainingStreams := len(l.normalOrder)
+			l.signalNormalSpaceLocked()
 			l.normalMu.Unlock()
 			l.observeNormalSchedule(first, len(frames), bytes, batchLimit, contended, remainingStreams, remainingFrames)
 			return frames, true
