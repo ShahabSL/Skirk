@@ -217,83 +217,110 @@ func hkdfSHA256(ikm, salt, info []byte, length int) []byte {
 	return okm[:length]
 }
 
-func Seal(key []byte, sid [16]byte, direction byte, sequence uint64, plaintext []byte, final bool) ([]byte, error) {
+// NewEnvelopeAEAD constructs a reusable AES-256-GCM AEAD for envelope sealing and opening.
+func NewEnvelopeAEAD(key []byte) (cipher.AEAD, error) {
 	if len(key) != keyLen {
 		return nil, fmt.Errorf("key must be %d bytes", keyLen)
-	}
-	if sequence > maxSequence {
-		return nil, errors.New("sequence out of supported nonce range")
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
+	return cipher.NewGCM(block)
+}
+
+func Seal(key []byte, sid [16]byte, direction byte, sequence uint64, plaintext []byte, final bool) ([]byte, error) {
+	gcm, err := NewEnvelopeAEAD(key)
 	if err != nil {
 		return nil, err
+	}
+	return SealWithAEAD(gcm, sid, direction, sequence, plaintext, final)
+}
+
+// SealWithAEAD encrypts plaintext into a single pre-sized envelope buffer using a caller-supplied AEAD.
+func SealWithAEAD(gcm cipher.AEAD, sid [16]byte, direction byte, sequence uint64, plaintext []byte, final bool) ([]byte, error) {
+	if gcm == nil {
+		return nil, errors.New("envelope AEAD is nil")
+	}
+	if sequence > maxSequence {
+		return nil, errors.New("sequence out of supported nonce range")
 	}
 	flags := FlagData
 	if final {
 		flags = FlagFinal
 	}
-	header := make([]byte, headerLen)
-	copy(header[0:4], []byte(envelopeMagic))
-	header[4] = envelopeVer
-	copy(header[5:21], sid[:])
-	header[21] = direction
-	header[22] = flags
-	binary.BigEndian.PutUint64(header[23:31], sequence)
-	binary.BigEndian.PutUint32(header[31:35], uint32(len(plaintext)))
-	binary.BigEndian.PutUint32(header[35:39], uint32(len(plaintext)+gcm.Overhead()))
-	ciphertext := gcm.Seal(nil, nonce(sid, direction, sequence), plaintext, header)
-	return append(header, ciphertext...), nil
+	out := make([]byte, headerLen, headerLen+len(plaintext)+gcm.Overhead())
+	copy(out[0:4], envelopeMagic)
+	out[4] = envelopeVer
+	copy(out[5:21], sid[:])
+	out[21] = direction
+	out[22] = flags
+	binary.BigEndian.PutUint64(out[23:31], sequence)
+	binary.BigEndian.PutUint32(out[31:35], uint32(len(plaintext)))
+	binary.BigEndian.PutUint32(out[35:39], uint32(len(plaintext)+gcm.Overhead()))
+	return gcm.Seal(out, nonce(sid, direction, sequence), plaintext, out[:headerLen]), nil
 }
 
-func OpenEnvelope(key, data []byte) (Envelope, []byte, error) {
+func parseEnvelopeHeader(data []byte) (Envelope, error) {
 	if len(data) < headerLen {
-		return Envelope{}, nil, errors.New("envelope too short")
+		return Envelope{}, errors.New("envelope too short")
 	}
 	header := data[:headerLen]
 	if !bytes.Equal(header[0:4], []byte(envelopeMagic)) {
-		return Envelope{}, nil, errors.New("bad envelope magic")
+		return Envelope{}, errors.New("bad envelope magic")
 	}
 	if header[4] != envelopeVer {
-		return Envelope{}, nil, fmt.Errorf("unsupported envelope version %d", header[4])
+		return Envelope{}, fmt.Errorf("unsupported envelope version %d", header[4])
 	}
 	var sid [16]byte
 	copy(sid[:], header[5:21])
-	direction := header[21]
-	flags := header[22]
-	sequence := binary.BigEndian.Uint64(header[23:31])
-	plaintextLen := binary.BigEndian.Uint32(header[31:35])
 	ciphertextLen := binary.BigEndian.Uint32(header[35:39])
 	if int(ciphertextLen) != len(data)-headerLen {
-		return Envelope{}, nil, errors.New("ciphertext length mismatch")
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return Envelope{}, nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return Envelope{}, nil, err
-	}
-	ciphertext := data[headerLen:]
-	plaintext, err := gcm.Open(nil, nonce(sid, direction, sequence), ciphertext, header)
-	if err != nil {
-		return Envelope{}, nil, err
-	}
-	if len(plaintext) != int(plaintextLen) {
-		return Envelope{}, nil, errors.New("plaintext length mismatch")
+		return Envelope{}, errors.New("ciphertext length mismatch")
 	}
 	return Envelope{
 		SessionID:    sid,
-		Direction:    direction,
-		Sequence:     sequence,
-		Flags:        flags,
-		PlaintextLen: plaintextLen,
-		Ciphertext:   ciphertext,
-	}, plaintext, nil
+		Direction:    header[21],
+		Sequence:     binary.BigEndian.Uint64(header[23:31]),
+		Flags:        header[22],
+		PlaintextLen: binary.BigEndian.Uint32(header[31:35]),
+		Ciphertext:   data[headerLen:],
+	}, nil
+}
+
+func openEnvelopeWithAEAD(gcm cipher.AEAD, env Envelope, data []byte) (Envelope, []byte, error) {
+	plaintext, err := gcm.Open(nil, nonce(env.SessionID, env.Direction, env.Sequence), env.Ciphertext, data[:headerLen])
+	if err != nil {
+		return Envelope{}, nil, err
+	}
+	if len(plaintext) != int(env.PlaintextLen) {
+		return Envelope{}, nil, errors.New("plaintext length mismatch")
+	}
+	return env, plaintext, nil
+}
+
+func OpenEnvelope(key, data []byte) (Envelope, []byte, error) {
+	env, err := parseEnvelopeHeader(data)
+	if err != nil {
+		return Envelope{}, nil, err
+	}
+	gcm, err := NewEnvelopeAEAD(key)
+	if err != nil {
+		return Envelope{}, nil, err
+	}
+	return openEnvelopeWithAEAD(gcm, env, data)
+}
+
+// OpenEnvelopeWithAEAD authenticates and decrypts an envelope using a caller-supplied AEAD.
+func OpenEnvelopeWithAEAD(gcm cipher.AEAD, data []byte) (Envelope, []byte, error) {
+	if gcm == nil {
+		return Envelope{}, nil, errors.New("envelope AEAD is nil")
+	}
+	env, err := parseEnvelopeHeader(data)
+	if err != nil {
+		return Envelope{}, nil, err
+	}
+	return openEnvelopeWithAEAD(gcm, env, data)
 }
 
 func nonce(sid [16]byte, direction byte, sequence uint64) []byte {
