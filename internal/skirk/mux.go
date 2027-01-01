@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -437,6 +438,71 @@ type driveMux struct {
 	uploadIDMu                  sync.Mutex
 	uploadIDPool                []string
 	uploadIDReserveDisabledTill time.Time
+	laneAEADMu                  sync.RWMutex
+	laneAEADs                   map[muxLaneAEADKey]cipher.AEAD
+}
+
+type muxLaneAEADKey struct {
+	transport string
+	direction byte
+	clientID  string
+	runID     string
+	lane      int
+	epoch     string
+}
+
+const muxLaneAEADCacheLimit = 256
+
+func (m *driveMux) laneAEAD(transport string, direction byte, clientID, runID string, lane int, epoch string) (cipher.AEAD, error) {
+	normTransport := normalizeMuxTransport(transport)
+	cacheEpoch := ""
+	if normTransport == "muxv5" {
+		cacheEpoch = epoch
+	}
+	key := muxLaneAEADKey{
+		transport: normTransport,
+		direction: direction,
+		clientID:  clientID,
+		runID:     runID,
+		lane:      lane,
+		epoch:     cacheEpoch,
+	}
+	m.laneAEADMu.RLock()
+	if m.laneAEADs != nil {
+		if aead, ok := m.laneAEADs[key]; ok {
+			m.laneAEADMu.RUnlock()
+			return aead, nil
+		}
+	}
+	m.laneAEADMu.RUnlock()
+
+	var derived []byte
+	var err error
+	if normTransport == "muxv5" {
+		derived, err = DeriveMuxLaneKeyV5(m.t.Secret, m.t.SessionID, direction, clientID, runID, lane, epoch)
+	} else {
+		derived, err = DeriveMuxLaneKeyV4(m.t.Secret, m.t.SessionID, direction, clientID, runID, lane)
+	}
+	if err != nil {
+		return nil, err
+	}
+	aead, err := NewEnvelopeAEAD(derived)
+	if err != nil {
+		return nil, err
+	}
+	m.laneAEADMu.Lock()
+	if m.laneAEADs != nil {
+		if existing, ok := m.laneAEADs[key]; ok {
+			m.laneAEADMu.Unlock()
+			return existing, nil
+		}
+	}
+	if m.laneAEADs == nil || len(m.laneAEADs) >= muxLaneAEADCacheLimit {
+		m.laneAEADs = make(map[muxLaneAEADKey]cipher.AEAD, 16)
+	}
+	m.laneAEADs[key] = aead
+	m.laneAEADMu.Unlock()
+	return aead, nil
 }
 
 type muxLane struct {
@@ -2779,16 +2845,11 @@ func (l *muxLane) prepareUploadBatchV4(ctx context.Context, frames []muxFrame) (
 		return muxPreparedUpload{}, err
 	}
 	seq := l.seq.Add(1)
-	var key []byte
-	if l.mux.transport == "muxv5" {
-		key, err = DeriveMuxLaneKeyV5(l.mux.t.Secret, l.mux.t.SessionID, l.mux.sendDir, clientID, runID, l.idx, l.mux.epoch)
-	} else {
-		key, err = DeriveMuxLaneKeyV4(l.mux.t.Secret, l.mux.t.SessionID, l.mux.sendDir, clientID, runID, l.idx)
-	}
+	aead, err := l.mux.laneAEAD(l.mux.transport, l.mux.sendDir, clientID, runID, l.idx, l.mux.epoch)
 	if err != nil {
 		return muxPreparedUpload{}, err
 	}
-	sealed, err := Seal(key, l.mux.t.SessionID, l.mux.sendDir, seq, raw, false)
+	sealed, err := SealWithAEAD(aead, l.mux.t.SessionID, l.mux.sendDir, seq, raw, false)
 	if err != nil {
 		return muxPreparedUpload{}, err
 	}
@@ -5171,18 +5232,12 @@ func (m *driveMux) processMuxObject(ctx context.Context, meta muxObjectMeta) err
 	if objectTransport != localTransport {
 		return fmt.Errorf("mux peer transport %s does not match local %s; update both client and exit", objectTransport, localTransport)
 	}
-	var key []byte
-	var err error
-	if localTransport == "muxv5" {
-		key, err = DeriveMuxLaneKeyV5(m.t.Secret, m.t.SessionID, m.recvDir, meta.ClientID, meta.RunID, meta.Lane, meta.Epoch)
-	} else {
-		key, err = DeriveMuxLaneKeyV4(m.t.Secret, m.t.SessionID, m.recvDir, meta.ClientID, meta.RunID, meta.Lane)
-	}
+	aead, err := m.laneAEAD(localTransport, m.recvDir, meta.ClientID, meta.RunID, meta.Lane, meta.Epoch)
 	if err != nil {
 		return err
 	}
 	decodeFrames := func(sealed []byte) ([]muxFrame, error) {
-		env, raw, err := OpenEnvelope(key, sealed)
+		env, raw, err := OpenEnvelopeWithAEAD(aead, sealed)
 		if err != nil {
 			return nil, err
 		}
@@ -6577,24 +6632,29 @@ func encodeMuxBatch(frames []muxFrame) ([]byte, error) {
 	if len(frames) > 65535 {
 		return nil, errors.New("too many mux frames")
 	}
-	var buf bytes.Buffer
-	buf.WriteString(muxMagic)
-	buf.WriteByte(muxVersion)
-	var tmp [muxFrameHeaderSize]byte
-	binary.BigEndian.PutUint16(tmp[:2], uint16(len(frames)))
-	buf.Write(tmp[:2])
+	const maxInt = int(^uint(0) >> 1)
+	total := muxBatchHeaderSize
 	for _, frame := range frames {
-		if uint64(len(frame.Payload)) > uint64(^uint32(0)) {
+		if uint64(len(frame.Payload)) > uint64(^uint32(0)) || len(frame.Payload) > maxInt-muxFrameHeaderSize-total {
 			return nil, errors.New("mux frame too large")
 		}
-		tmp[0] = frame.Kind
-		binary.BigEndian.PutUint64(tmp[1:9], frame.StreamID)
-		binary.BigEndian.PutUint64(tmp[9:17], frame.Seq)
-		binary.BigEndian.PutUint32(tmp[17:21], uint32(len(frame.Payload)))
-		buf.Write(tmp[:muxFrameHeaderSize])
-		buf.Write(frame.Payload)
+		total += muxFrameHeaderSize + len(frame.Payload)
 	}
-	return buf.Bytes(), nil
+	out := make([]byte, total)
+	copy(out[0:4], muxMagic)
+	out[4] = muxVersion
+	binary.BigEndian.PutUint16(out[5:7], uint16(len(frames)))
+	off := muxBatchHeaderSize
+	for _, frame := range frames {
+		out[off] = frame.Kind
+		binary.BigEndian.PutUint64(out[off+1:off+9], frame.StreamID)
+		binary.BigEndian.PutUint64(out[off+9:off+17], frame.Seq)
+		binary.BigEndian.PutUint32(out[off+17:off+21], uint32(len(frame.Payload)))
+		off += muxFrameHeaderSize
+		copy(out[off:], frame.Payload)
+		off += len(frame.Payload)
+	}
+	return out, nil
 }
 
 func decodeMuxBatch(data []byte) ([]muxFrame, error) {
@@ -6621,11 +6681,19 @@ func decodeMuxBatch(data []byte) ([]muxFrame, error) {
 		if size < 0 || size > len(data)-off {
 			return nil, errors.New("bad mux frame size")
 		}
+		var payload []byte
+		if count == 1 {
+			// Single-frame bulk batches can share the freshly decrypted buffer
+			// without allocating a second multi-megabyte slice.
+			payload = data[off : off+size : off+size]
+		} else {
+			payload = append([]byte(nil), data[off:off+size]...)
+		}
 		frames = append(frames, muxFrame{
 			Kind:     kind,
 			StreamID: streamID,
 			Seq:      seq,
-			Payload:  append([]byte(nil), data[off:off+size]...),
+			Payload:  payload,
 		})
 		off += size
 	}
