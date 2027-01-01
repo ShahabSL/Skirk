@@ -130,6 +130,8 @@ type DriveConfig struct {
 	UploadStallHedgeBudgetBytes int64 `json:"upload_stall_hedge_budget_bytes,omitempty"`
 	SeparateUploadPool          bool  `json:"separate_upload_pool,omitempty"`
 	SeparateBulkMediaPool       bool  `json:"separate_bulk_media_pool,omitempty"`
+	// BulkMediaPoolSize creates N independent same-route HTTP clients for bulk p1 media uploads and downloads (0 disables, 1..8 enables).
+	BulkMediaPoolSize           int   `json:"bulk_media_pool_size,omitempty"`
 }
 
 // ValidateGoogleProjectID accepts the standard, user-assigned Cloud project ID
@@ -433,6 +435,9 @@ func (c *Config) Validate() error {
 	}
 	if size := c.Drive.MetadataOnlyMaxBytes; size != 0 && size != 8192 && size != 16384 {
 		return errors.New("config.drive.metadata_only_max_bytes must be 0, 8192, or 16384")
+	}
+	if size := c.Drive.BulkMediaPoolSize; size < 0 || size > 8 {
+		return errors.New("config.drive.bulk_media_pool_size must be between 0 and 8")
 	}
 	switch strings.TrimSpace(c.Route.Mode) {
 	case "", "direct", "real_pinned", "google_front", "google_front_pinned", "google_front_h1", "google_front_h1_pinned", "google_front_h3_pinned":

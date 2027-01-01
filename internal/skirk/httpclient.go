@@ -269,8 +269,9 @@ func NewGoogleHTTPClient(route RouteConfig) *GoogleHTTPClient {
 				}
 				return uconn, nil
 			},
-			ReadIdleTimeout: 30 * time.Second,
-			PingTimeout:     15 * time.Second,
+			ReadIdleTimeout:  30 * time.Second,
+			PingTimeout:      15 * time.Second,
+			MaxReadFrameSize: 256 << 10,
 		}
 		return &GoogleHTTPClient{
 			client: &http.Client{Transport: transport, Timeout: time.Duration(route.TimeoutSeconds) * time.Second, CheckRedirect: keepGoogleHTTPRedirectResponse},
@@ -313,6 +314,7 @@ func NewGoogleHTTPClient(route RouteConfig) *GoogleHTTPClient {
 		ResponseHeaderTimeout: time.Duration(route.TimeoutSeconds) * time.Second,
 		ExpectContinueTimeout: 0,
 		TLSClientConfig:       &stdtls.Config{MinVersion: stdtls.VersionTLS12},
+		HTTP2:                 &http.HTTP2Config{MaxReadFrameSize: 256 << 10},
 	}
 	if isGoogleFrontHTTP1Route(route.Mode) {
 		transport.DialTLSContext = tlsDialContext

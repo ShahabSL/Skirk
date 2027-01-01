@@ -9,6 +9,9 @@ func (t *Tunnel) RefreshNetworkPath() {
 		for _, client := range []*GoogleHTTPClient{drive.http, drive.normalUploadHTTP, drive.normalDownloadHTTP, drive.slotReadHTTP, drive.slotWriteHTTP} {
 			clients[client] = struct{}{}
 		}
+		for _, client := range drive.bulkMediaPool {
+			clients[client] = struct{}{}
+		}
 	}
 	if preview := t.udpPreview; preview != nil {
 		clients[preview.http] = struct{}{}
