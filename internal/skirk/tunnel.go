@@ -612,6 +612,14 @@ type adaptiveLimiter struct {
 	logger        *log.Logger
 	lastLog       time.Time
 	backoffUntil  time.Time
+	notify        chan struct{}
+}
+
+func (l *adaptiveLimiter) notifyWaitersLocked() {
+	if l.notify != nil {
+		close(l.notify)
+		l.notify = nil
+	}
 }
 
 func newAdaptiveLimiter(initial, max int, slowThreshold time.Duration, name string, logger *log.Logger) *adaptiveLimiter {
@@ -657,8 +665,6 @@ func (l *adaptiveLimiter) Acquire(ctx context.Context, priority bool) (func(erro
 }
 
 func (l *adaptiveLimiter) AcquireBytes(ctx context.Context, priority bool) (func(error, int64), error) {
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
 	registeredWait := false
 	for {
 		l.mu.Lock()
@@ -679,6 +685,11 @@ func (l *adaptiveLimiter) AcquireBytes(ctx context.Context, priority bool) (func
 			if priority {
 				l.priorityBusy++
 			}
+			if !priority && l.normalWait == 0 && l.priorityWait > 0 {
+				// Releasing the normal wait reservation can unblock a priority
+				// waiter even when no in-flight slot has finished yet.
+				l.notifyWaitersLocked()
+			}
 			l.mu.Unlock()
 			started := time.Now()
 			var once sync.Once
@@ -688,16 +699,21 @@ func (l *adaptiveLimiter) AcquireBytes(ctx context.Context, priority bool) (func
 				})
 			}, nil
 		}
+		if l.notify == nil {
+			l.notify = make(chan struct{})
+		}
+		waitCh := l.notify
 		l.mu.Unlock()
 		select {
 		case <-ctx.Done():
+			l.mu.Lock()
 			if registeredWait {
-				l.mu.Lock()
 				l.unregisterWaiterLocked(priority)
-				l.mu.Unlock()
 			}
+			l.notifyWaitersLocked()
+			l.mu.Unlock()
 			return nil, ctx.Err()
-		case <-ticker.C:
+		case <-waitCh:
 		}
 	}
 }
@@ -784,7 +800,10 @@ func (l *adaptiveLimiter) normalReserveLocked() int {
 
 func (l *adaptiveLimiter) release(priority bool, err error, duration time.Duration, bytes int64) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	defer func() {
+		l.notifyWaitersLocked()
+		l.mu.Unlock()
+	}()
 	if l.inFlight > 0 {
 		l.inFlight--
 	}
