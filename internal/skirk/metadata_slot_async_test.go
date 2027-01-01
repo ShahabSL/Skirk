@@ -443,3 +443,157 @@ func TestSlotAsyncSlotFirstLateImmutableIsDeduplicated(t *testing.T) {
 		t.Fatal("late copy duplicated stream data")
 	}
 }
+
+func countSlotPatches(store *shadowSlotMemoryStore, targetID string) int {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	count := 0
+	for _, id := range store.patchedIDs {
+		if id == targetID {
+			count++
+		}
+	}
+	return count
+}
+
+func advanceSlotProcessedACK(t *testing.T, ctx context.Context, store *shadowSlotMemoryStore, sender *driveMux, sendLink, recvLink *muxSlotLink) {
+	t.Helper()
+	req := asyncAckBatch(t, sender, 1)
+	if _, err := sendLink.peer.enqueue(req.name, req.sealed); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.patchSlotShadow(ctx, sendLink); err != nil {
+		t.Fatal(err)
+	}
+	info, err := store.GetMetadataSlot(ctx, sendLink.upID, sendLink.upName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := recvLink.peer.receive(info.Description)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("receive staged records=%d err=%v", len(records), err)
+	}
+	if err := recvLink.peer.markProcessed(records[0].SlotSeq, records[0].MuxName); err != nil {
+		t.Fatal(err)
+	}
+	if recvLink.peer.acked() != 1 {
+		t.Fatalf("acked=%d, want 1", recvLink.peer.acked())
+	}
+}
+
+func openDownSlotSnapshot(t *testing.T, ctx context.Context, store *shadowSlotMemoryStore, exit *driveMux, down *muxSlotLink) metadataSlotSnapshot {
+	t.Helper()
+	info, err := store.GetMetadataSlot(ctx, down.downID, down.downName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec, err := newMetadataSlotCodec(exit.t.Secret, exit.t.SessionID, DirectionDown, exit.t.ClientID, exit.t.RunID, down.generation, metadataSlotLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := codec.open(info.Description)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func TestSlotWriterCoalescesACKWithImminentRecord(t *testing.T) {
+	store := newShadowSlotMemoryStore()
+	client, exit, up, down := deliverySlotPair(t, store)
+	client.t.MetadataSlotAsyncV1 = true
+	exit.t.MetadataSlotAsyncV1 = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer client.stopSlotLinks()
+	advanceSlotProcessedACK(t, ctx, store, client, up, down)
+
+	writerDone := make(chan struct{})
+	go func() { defer close(writerDone); exit.runSlotShadowWriter(ctx, down) }()
+	defer func() { cancel(); <-writerDone; waitAsyncIdle(t, exit) }()
+
+	down.ackWake <- struct{}{}
+	time.Sleep(20 * time.Millisecond)
+	if got := countSlotPatches(store, down.downID); got != 0 {
+		t.Fatalf("standalone ACK PATCH fired early before coalesce window: %d", got)
+	}
+
+	reply := asyncAckBatch(t, exit, 1)
+	if !exit.lanes[exit.frameLane(reply.frames[0])].handoffSlotDelivery(ctx, reply) {
+		t.Fatal("reply handoff failed")
+	}
+	select {
+	case err := <-reply.frames[0].Ack.ch:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("coalesced reply publication ACK missing")
+	}
+	time.Sleep(muxSlotAckCoalesceDelay + 30*time.Millisecond)
+	if got := countSlotPatches(store, down.downID); got != 1 {
+		t.Fatalf("expected 1 coalesced PATCH, got %d", got)
+	}
+	snapshot := openDownSlotSnapshot(t, ctx, store, exit, down)
+	if snapshot.ack != 1 || len(snapshot.records) != 1 {
+		t.Fatalf("coalesced snapshot ack=%d records=%d, want ack=1 records=1", snapshot.ack, len(snapshot.records))
+	}
+}
+
+func TestSlotWriterFlushesStandaloneACKAfterCoalesceWindow(t *testing.T) {
+	store := newShadowSlotMemoryStore()
+	client, exit, up, down := deliverySlotPair(t, store)
+	client.t.MetadataSlotAsyncV1 = true
+	exit.t.MetadataSlotAsyncV1 = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer client.stopSlotLinks()
+	advanceSlotProcessedACK(t, ctx, store, client, up, down)
+
+	writerDone := make(chan struct{})
+	go func() { defer close(writerDone); exit.runSlotShadowWriter(ctx, down) }()
+	defer func() { cancel(); <-writerDone }()
+
+	down.ackWake <- struct{}{}
+	deadline := time.Now().Add(muxSlotAckCoalesceDelay + time.Second)
+	for {
+		down.mu.Lock()
+		lastAck := down.lastAck
+		down.mu.Unlock()
+		if countSlotPatches(store, down.downID) >= 1 && lastAck == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("standalone ACK PATCH did not flush after coalesce window")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	snapshot := openDownSlotSnapshot(t, ctx, store, exit, down)
+	if snapshot.ack != 1 || len(snapshot.records) != 0 {
+		t.Fatalf("standalone ACK snapshot ack=%d records=%d, want 1/0", snapshot.ack, len(snapshot.records))
+	}
+}
+
+func TestSlotWriterCancelsDuringACKCoalesceWait(t *testing.T) {
+	store := newShadowSlotMemoryStore()
+	client, exit, up, down := deliverySlotPair(t, store)
+	client.t.MetadataSlotAsyncV1 = true
+	exit.t.MetadataSlotAsyncV1 = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer client.stopSlotLinks()
+	advanceSlotProcessedACK(t, ctx, store, client, up, down)
+
+	writerDone := make(chan struct{})
+	go func() { defer close(writerDone); exit.runSlotShadowWriter(ctx, down) }()
+	defer func() { cancel(); <-writerDone }()
+
+	down.ackWake <- struct{}{}
+	time.Sleep(5 * time.Millisecond)
+	cancel()
+	select {
+	case <-writerDone:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not exit promptly when canceled during ACK coalesce wait")
+	}
+	if got := countSlotPatches(store, down.downID); got != 0 {
+		t.Fatalf("canceled writer sent %d PATCHes, want 0", got)
+	}
+}

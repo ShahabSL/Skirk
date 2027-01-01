@@ -19,6 +19,7 @@ const (
 	muxSlotMaxActiveRuns       = 16
 	muxSlotSetupTimeout        = 10 * time.Second
 	muxSlotMinPatchInterval    = 250 * time.Millisecond
+	muxSlotAckCoalesceDelay    = 200 * time.Millisecond
 	muxSlotShadowLifetime      = 2 * time.Minute
 	muxSlotAcceptTimeout       = 45 * time.Second
 	muxSlotShadowMaxPatches    = 64
