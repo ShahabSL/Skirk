@@ -284,6 +284,21 @@ func (m *driveMux) runSlotShadowWriter(ctx context.Context, link *muxSlotLink) {
 			if link.peer.acked() <= lastAck {
 				continue
 			}
+			// Briefly hold standalone ACK-only PATCHes so an imminent reply in
+			// shadowQ can piggyback the ACK onto one data PATCH instead of
+			// stalling behind an empty ACK PATCH on the serialized slot writer.
+			timer := time.NewTimer(muxSlotAckCoalesceDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case record := <-link.shadowQ:
+				timer.Stop()
+				if !m.enqueueSlotWriterRecord(link, record) && !link.canSend() {
+					continue
+				}
+			case <-timer.C:
+			}
 			if err := m.patchSlotShadow(ctx, link); err != nil {
 				m.logSlotShadowError(err)
 				link.failDeliveryWaiters(err)
